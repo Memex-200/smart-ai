@@ -1,15 +1,26 @@
+import os
+from pathlib import Path
+
 from flask import Flask, request, jsonify
+from flask_cors import CORS
 import pandas as pd
 import joblib
 from math import radians, cos, sin, sqrt, atan2
 
 app = Flask(__name__)
+CORS(app)
 
 # ===========================
-# Load Model & Data ONCE
+# Configuration
 # ===========================
-model = joblib.load("final_model_rf.pkl")
-df = pd.read_csv("job_matching_dataset_realistic13.csv")
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = Path(os.getenv("AI_MODEL_PATH", BASE_DIR / "final_model_rf.pkl"))
+DATASET_PATH = Path(os.getenv("AI_DATASET_PATH", BASE_DIR / "job_matching_dataset_realistic13.csv"))
+TOP_MATCHES_COUNT = int(os.getenv("TOP_MATCHES_COUNT", "5"))
+
+model = None
+df = None
+startup_error = None
 
 JOB_LIST = {
     0: "سباك", 1: "كهربائي", 2: "نجار", 3: "نقاش (دهان)",
@@ -29,6 +40,51 @@ GOV_COORDS = {
     24: (27.18, 31.18), 25: (29.31, 30.84), 26: (28.82, 30.90)
 }
 
+REQUIRED_DATASET_COLUMNS = {
+    "job_job_type",
+    "job_location",
+    "skill_overlap",
+    "skill_match_ratio",
+    "experience_fit",
+    "location_score",
+}
+
+
+def resolve_path(path):
+    path = Path(path)
+    return path if path.is_absolute() else BASE_DIR / path
+
+
+def load_artifacts():
+    global model, df, startup_error
+
+    try:
+        model_path = resolve_path(MODEL_PATH)
+        dataset_path = resolve_path(DATASET_PATH)
+
+        if not model_path.exists():
+            raise FileNotFoundError(f"Model file not found: {model_path}")
+
+        if not dataset_path.exists():
+            raise FileNotFoundError(f"Dataset file not found: {dataset_path}")
+
+        loaded_model = joblib.load(model_path)
+        loaded_df = pd.read_csv(dataset_path)
+        missing_columns = REQUIRED_DATASET_COLUMNS.difference(loaded_df.columns)
+
+        if missing_columns:
+            missing = ", ".join(sorted(missing_columns))
+            raise ValueError(f"Dataset is missing required columns: {missing}")
+
+        model = loaded_model
+        df = loaded_df
+        startup_error = None
+    except Exception as exc:
+        model = None
+        df = None
+        startup_error = str(exc)
+
+
 def haversine(coord1, coord2):
     R = 6371
     lat1, lon1 = coord1
@@ -40,32 +96,77 @@ def haversine(coord1, coord2):
     return R * 2 * atan2(sqrt(a), sqrt(1 - a))
 
 
+def get_json_payload():
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return None, (jsonify({"error": "invalid json body"}), 400)
+
+    return data, None
+
+
+def get_int_field(data, field_name):
+    value = data.get(field_name)
+
+    if value is None:
+        raise ValueError(f"{field_name} is required")
+
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field_name} must be an integer")
+
+
+# ===========================
+# Health Endpoint
+# ===========================
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({
+        "status": "ready" if model is not None and df is not None else "not_ready",
+        "modelLoaded": model is not None,
+        "datasetLoaded": df is not None,
+        "error": startup_error,
+    }), 200
+
+
 # ===========================
 # Recommendation Endpoint
 # ===========================
 @app.route("/recommend", methods=["POST"])
 def recommend():
-    data = request.get_json()
+    if model is None or df is None:
+        return jsonify({
+            "error": "ai service is not ready",
+            "details": startup_error,
+        }), 503
 
-    # استقبال البيانات من ASP.NET
-    worker_job  = data.get("worker_job_type")
-    worker_gov  = data.get("worker_location")
-    worker_exp  = data.get("worker_experience")
+    data, error_response = get_json_payload()
+    if error_response is not None:
+        return error_response
+
+    try:
+        worker_job = get_int_field(data, "worker_job_type")
+        worker_gov = get_int_field(data, "worker_location")
+        worker_exp = get_int_field(data, "worker_experience")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     # التحقق من البيانات
-    if worker_job is None or worker_gov is None or worker_exp is None:
-        return jsonify({"error": "missing fields"}), 400
-
-    if worker_job not in range(16) or worker_gov not in range(27):
+    if worker_job not in JOB_LIST or worker_gov not in GOV_COORDS:
         return jsonify({"error": "invalid job type or location"}), 400
+
+    if worker_exp < 0:
+        return jsonify({"error": "worker_experience must be zero or greater"}), 400
 
     worker_coord = GOV_COORDS[worker_gov]
     jobs = df.copy()
     scores = []
+    distances = []
 
     for _, row in jobs.iterrows():
-        job_type  = row["job_job_type"]
-        job_gov   = row["job_location"]
+        job_type  = int(row["job_job_type"])
+        job_gov   = int(row["job_location"])
         job_coord = GOV_COORDS.get(job_gov, worker_coord)
 
         distance_km   = haversine(worker_coord, job_coord)
@@ -86,15 +187,17 @@ def recommend():
 
         prob = model.predict_proba(features)[0][1]
         scores.append(prob)
+        distances.append(distance_km)
 
     jobs["match_score"] = scores
-    best_jobs = jobs.sort_values(by="match_score", ascending=False).head(5)
+    jobs["distance_km"] = distances
+    best_jobs = jobs.sort_values(by="match_score", ascending=False).head(TOP_MATCHES_COUNT)
 
     # تجهيز الـ Response
     result = []
     for _, row in best_jobs.iterrows():
         result.append({
-            "jobName":    JOB_LIST.get(row["job_job_type"], "Unknown"),
+            "jobName":    JOB_LIST.get(int(row["job_job_type"]), "Unknown"),
             "jobLocation": int(row["job_location"]),
             "distanceKm": round(float(row.get("distance_km", 0)), 1),
             "matchScore": round(float(row["match_score"]), 3)
@@ -103,5 +206,8 @@ def recommend():
     return jsonify({"topMatches": result}), 200
 
 
+load_artifacts()
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, debug=False)

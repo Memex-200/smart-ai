@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
@@ -10,15 +11,20 @@ public class RecommendationService : IRecommendationService
 {
     private readonly HttpClient _httpClient;
     private readonly ILogger<RecommendationService> _logger;
+    private readonly string _recommendEndpoint;
 
-    // رابط الـ Python AI API (Flask/FastAPI)
-    // يُعرَّف في appsettings.json
-    private const string PythonApiUrl = "http://localhost:5000/recommend";
-
-    public RecommendationService(HttpClient httpClient, ILogger<RecommendationService> logger)
+    public RecommendationService(
+        HttpClient httpClient,
+        ILogger<RecommendationService> logger,
+        IConfiguration configuration)
     {
         _httpClient = httpClient;
         _logger = logger;
+
+        var baseUrl = configuration["PythonAI:BaseUrl"]?.TrimEnd('/');
+        _recommendEndpoint = string.IsNullOrWhiteSpace(baseUrl)
+            ? "http://localhost:5000/recommend"
+            : $"{baseUrl}/recommend";
     }
 
     public async Task<Result<RecommendationResponse>> GetRecommendedJobsAsync(RecommendationRequest request)
@@ -37,11 +43,15 @@ public class RecommendationService : IRecommendationService
             var content = new StringContent(json, Encoding.UTF8, "application/json");
 
             // إرسال الـ Request للـ Python API
-            var response = await _httpClient.PostAsync(PythonApiUrl, content);
+            var response = await _httpClient.PostAsync(_recommendEndpoint, content);
 
             if (!response.IsSuccessStatusCode)
             {
-                _logger.LogError("Python AI API returned error: {StatusCode}", response.StatusCode);
+                var errorBody = await response.Content.ReadAsStringAsync();
+                _logger.LogError(
+                    "Python AI API returned error: {StatusCode}. Body: {Body}",
+                    response.StatusCode,
+                    errorBody);
                 return Result.Failure<RecommendationResponse>(
                     new Error("Recommendation.Failed", "فشل في الحصول على التوصيات"));
             }
